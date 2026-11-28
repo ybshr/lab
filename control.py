@@ -10,15 +10,25 @@ import numpy as np
 
 from bezier import Bezier
 from path import computepath
-    
+import pinocchio as pin 
+
 # in my solution these gains were good enough for all joints but you might want to tune this.
 Kp = 300.               # proportional gain (P of PD)
 Kv = 2 * np.sqrt(Kp)   # derivative gain (D of PD)
 
 def controllaw(sim, robot, trajs, tcurrent, cube):
     q, vq = sim.getpybulletstate()
-    #TODO 
-    torques = [0.0 for _ in sim.bulletCtrlJointsInPinOrder]
+    q_of_t, qv_of_t , qvv_of_t = trajs 
+
+    q_ref = q_of_t(tcurrent)
+    vq_ref = qv_of_t(tcurrent)
+    aq_ref = qvv_of_t(tcurrent)
+    
+    aq = aq_ref + Kp * (q_ref - q) + Kv * (vq_ref - vq)
+    M = pin.crba(robot.model, robot.data, q)      # mass matrix
+    h = pin.nle(robot.model, robot.data, q, vq)   # gravity + Coriolis
+    
+    torques = M @ aq + h    
     sim.step(torques)
 
 if __name__ == "__main__":
