@@ -55,8 +55,7 @@ if __name__ == "__main__":
     #TODO this is just an example, you are free to do as you please.
     #In any case this trajectory does not follow the path 
     #0 init and end velocities
-    def maketraj(q0,q1,T): #TODO compute a real trajectory !
-        path = computepath(q0, q1, CUBE_PLACEMENT, CUBE_PLACEMENT_TARGET)
+    def maketraj(path,T): #TODO compute a real trajectory !
         pts = [path[0]] * 2 + list(path) + [path[-1]] * 2 
         q_of_t = Bezier(pts,t_max=T)
         vq_of_t = q_of_t.derivative(1)
