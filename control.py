@@ -9,6 +9,7 @@ Created on Wed Sep  6 15:32:51 2023
 import numpy as np
 
 from bezier import Bezier
+from path import computepath
     
 # in my solution these gains were good enough for all joints but you might want to tune this.
 Kp = 300.               # proportional gain (P of PD)
@@ -45,7 +46,9 @@ if __name__ == "__main__":
     #In any case this trajectory does not follow the path 
     #0 init and end velocities
     def maketraj(q0,q1,T): #TODO compute a real trajectory !
-        q_of_t = Bezier([q0,q0,q1,q1],t_max=T)
+        path = computepath(q0, q1, CUBE_PLACEMENT, CUBE_PLACEMENT_TARGET)
+        pts = [path[0]] * 2 + list(path) + [path[-1]] * 2 
+        q_of_t = Bezier(pts,t_max=T)
         vq_of_t = q_of_t.derivative(1)
         vvq_of_t = vq_of_t.derivative(1)
         return q_of_t, vq_of_t, vvq_of_t
