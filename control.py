@@ -6,6 +6,7 @@ Created on Wed Sep  6 15:32:51 2023
 @author: stonneau
 """
 
+from config import LEFT_HAND, RIGHT_HAND
 import numpy as np
 
 from bezier import Bezier
@@ -15,6 +16,8 @@ import pinocchio as pin
 # in my solution these gains were good enough for all joints but you might want to tune this.
 Kp = 300.               # proportional gain (P of PD)
 Kv = 2 * np.sqrt(Kp)   # derivative gain (D of PD)
+F_GRIP = 20.   # N, squeeze force of each hand on the cube
+
 
 def controllaw(sim, robot, trajs, tcurrent, cube):
     q, vq = sim.getpybulletstate()
@@ -28,8 +31,32 @@ def controllaw(sim, robot, trajs, tcurrent, cube):
     M = pin.crba(robot.model, robot.data, q)      # mass matrix
     h = pin.nle(robot.model, robot.data, q, vq)   # gravity + Coriolis
     
-    torques = M @ aq + h    
-    sim.step(torques)
+    tau = M @ aq + h    
+
+    # ---- squeeze the cube ----
+    pin.framesForwardKinematics(robot.model, robot.data, q)
+    pin.computeJointJacobians(robot.model, robot.data, q)
+
+    idL = robot.model.getFrameId(LEFT_HAND)
+    idR = robot.model.getFrameId(RIGHT_HAND) 
+
+    ## get the left and right hand position  
+    pL = robot.data.oMf[idL].translation        
+    pR = robot.data.oMf[idR].translation          
+
+    d = (pR - pL) / np.linalg.norm(pR - pL) 
+    
+    JL = pin.getFrameJacobian(robot.model, robot.data, idL, pin.LOCAL_WORLD_ALIGNED)
+    JR = pin.getFrameJacobian(robot.model, robot.data, idR, pin.LOCAL_WORLD_ALIGNED)
+
+    fL = np.hstack([ F_GRIP * d, np.zeros(3)])    # left pushes toward right
+    fR = np.hstack([-F_GRIP * d, np.zeros(3)])    # right pushes toward left
+                                                  # (6D: force xyz + torque xyz, torque = 0)
+
+    tau = tau + JL.T @ fL + JR.T @ fR
+
+
+    sim.step(tau)
 
 if __name__ == "__main__":
         
