@@ -8,6 +8,7 @@ Created on Wed Sep  6 15:32:51 2023
 
 from config import LEFT_HAND, RIGHT_HAND
 import numpy as np
+import pybullet as pyb
 
 from bezier import Bezier
 from path import computepath
@@ -16,7 +17,7 @@ import pinocchio as pin
 # in my solution these gains were good enough for all joints but you might want to tune this.
 Kp = 300.               # proportional gain (P of PD)
 Kv = 2 * np.sqrt(Kp)   # derivative gain (D of PD)
-F_GRIP = 20.   # N, squeeze force of each hand on the cube
+F_GRIP = 30.   # N, squeeze force of each hand on the cube
 
 
 def controllaw(sim, robot, trajs, tcurrent, cube):
@@ -51,10 +52,16 @@ def controllaw(sim, robot, trajs, tcurrent, cube):
 
     fL = np.hstack([ F_GRIP * d, np.zeros(3)])    # left pushes toward right
     fR = np.hstack([-F_GRIP * d, np.zeros(3)])    # right pushes toward left
-                                                  # (6D: force xyz + torque xyz, torque = 0)
+                                                
 
     tau = tau + JL.T @ fL + JR.T @ fR
+    
+    # feedforward: weight that Pinocchio's model doesn't know about
+    #   - 1 kg PyBullet gives each empty LARM/RARM_EFF_Link
+    #   - half of the cube (0.14 kg + 2 hook links at 1 kg each in PyBullet = 2.14 kg)
 
+    f_up = np.array([0., 0., (1.0 + 2.14 / 2) * 9.81, 0., 0., 0.])
+    tau = tau + JL.T @ f_up + JR.T @ f_up
 
     sim.step(tau)
 
@@ -91,8 +98,8 @@ if __name__ == "__main__":
     
     
     #TODO this is just a random trajectory, you need to do this yourself
-    total_time=4.
-    trajs = maketraj(q0, qe, total_time)   
+    total_time=8.
+    trajs = maketraj(path , total_time)   
     
     tcur = 0.
     
@@ -100,6 +107,10 @@ if __name__ == "__main__":
     while tcur < total_time:
         rununtil(controllaw, DT, sim, robot, trajs, tcur, cube)
         tcur += DT
-    
+        tcur += DT
+        if int(round(tcur / DT)) % 500 == 0:          # every 0.5 s
+            p = pyb.getBasePositionAndOrientation(sim.cubeId)[0]
+            print("t=%.1f  cube x=%.3f y=%.3f z=%.3f" % (tcur, *p))
+        
     
     
