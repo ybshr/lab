@@ -1,0 +1,653 @@
+# Implementation notes
+
+These notes explain how my solution works: the overall pipeline first, then every function.
+Part 1 (geometry) is about finding a valid path; Part 2 (dynamics) is about making the simulated robot follow it while holding the cube.
+
+## Status
+
+| Part | File | Status |
+|---|---|---|
+| I. Inverse geometry (`computeqgrasppose`) | `inverse_geometry.py` | ✅ Done and verified (both hands < 0.4 mm / 0.05° from the hooks, no collision, joint limits respected) |
+| II. Motion planning (`computepath`) | `path.py` | ✅ Done and verified (tested on several random seeds: grasp kept along the whole path, 0 collisions, 0 joint-limit violations, max joint step ≈ 0.07 rad, cube lifted over the obstacle to z ≈ 1.1 m) |
+| Part 2.I Trajectory (`maketraj`) | `control.py` | ✅ Level 0: Bezier curve through the path, zero velocity and acceleration at both ends |
+| Part 2.II Control law (`controllaw`) | `control.py` | ✅ Inverse dynamics + squeeze + feedforward. The cube is lifted, carried over the obstacle and placed about 1 cm from the target |
+
+## The big picture
+
+The robot (Nextage) must pick up the cube with **both hands** and carry it to the green target, **around the obstacle**, without letting go and without hitting anything.
+
+```
+            top view of the table
+
+   start ■                              ■ goal (green box)
+  (0.33,-0.30)                          (0.40, 0.11)
+            ╲                         ╱
+             ╲     ███████████      ╱
+              ╲    █ obstacle █    ╱      straight line is blocked
+               ╲   ███████████   ╱        → the cube must go around / over
+                ╲  (0.43,-0.10)  ╱
+                 ● ─ ● ─ ● ─ ● ─            waypoints found by the RRT
+```
+
+The robot base never moves. Only the **joints** move (1 chest + 2 head + 6 per arm = 15).
+"Moving the cube" means changing the joint configuration `q` so that both hands, still on the hooks, carry it.
+
+## Full pipeline
+
+```
+ ┌──────────────────────────── Part I: inverse geometry ────────────────────────────┐
+ │                                                                                  │
+ │   CUBE_PLACEMENT ──▶ computeqgrasppose ──▶ q0   (robot holding cube at start)    │
+ │   CUBE_PLACEMENT_TARGET ──▶ computeqgrasppose ──▶ qe  (robot holding cube at goal)│
+ │                                                                                  │
+ └──────────────────────────────────────┬───────────────────────────────────────────┘
+                                        │
+                                        ▼
+ ┌──────────────────────────── Part II: motion planning ────────────────────────────┐
+ │                                                                                  │
+ │   computepath(q0, qe, cube_start, cube_goal)                                     │
+ │        │                                                                         │
+ │        │   RRT loop (in CUBE space, 3D positions)                                │
+ │        │   ┌────────────────────────────────────────────────────────────┐        │
+ │        ├──▶│ RAND_CUBE       random valid cube spot (+ its grasp q)     │        │
+ │        │   │ NEAREST_VERTEX  closest tree node to that spot             │        │
+ │        │   │ NEW_CONF        carry cube a small step toward it (IK)     │        │
+ │        │   │ ADD_EDGE...     add the new node to the tree               │        │
+ │        │   │ VALID_EDGE      can we carry it straight to the goal?      │        │
+ │        │   └──────────────┬─────────────────────────────────────────────┘        │
+ │        │                  │ yes                                                  │
+ │        ▼                  ▼                                                      │
+ │   getpath(G) ──▶ [q0, q1, q2, ..., qe]   list of configurations                  │
+ │                                                                                  │
+ └──────────────────────────────────────┬───────────────────────────────────────────┘
+                                        ▼
+                         displaypath ──▶ animation in meshcat
+```
+
+---
+
+## Part I: `inverse_geometry.py`
+
+### `computeqgrasppose(robot, qcurrent, cube, cubetarget, viz=None)`
+
+**Goal:** given a cube placement, find a configuration `q` where the left hand is on the cube's left hook and the right hand is on its right hook.
+
+**Returns:** `(q, success)`. `success` is `True` only if both hands reached their hooks, there is no collision, and the joint limits are respected.
+
+```
+        LEFT_HOOK ●──[ cube ]──● RIGHT_HOOK
+                  ▲            ▲
+            left hand      right hand
+            must go here   must go here
+```
+
+**Algorithm:** iterative inverse kinematics with two prioritised tasks, the same structure as the tool + gaze loop in tutorial 3.
+
+```
+q = qcurrent
+repeat (max 1000 times):
+    1. forward kinematics       → where are both hands now?          (oMhandL, oMhandR)
+    2. 6D error per hand        → nu = log( oMhand⁻¹ · oMhook )        (position + rotation)
+    3. Jacobian per hand        → J  (6 × 15), in the hand's LOCAL frame
+    4. stop if both errors < EPSILON
+    5. priority 1, left hand    → vq  = pinv(JL) · nuL
+    6. priority 2, right hand   → vq += pinv(JR · P) · (nuR − JR · vq)
+                                  where P = I − pinv(JL)·JL   (null space of task 1)
+    7. integrate + clamp        → q = integrate(q, vq·DT), then projecttojointlimits
+success = errors small AND no collision
+```
+
+**Key points:**
+
+- **Why both hands interact:** they share `CHEST_JOINT0`, so they can't be solved separately and added. The null-space projector `P` lets the right hand use only motions that don't disturb the left hand.
+
+  ```
+              chest (shared)
+             /              \
+    left arm (6)          right arm (6)
+  ```
+
+- **Why `pin.LOCAL`:** `log(oMhand⁻¹ · oMhook)` is the hook seen from the hand, so the error is written in the hand's own axes. The Jacobian must use the same axes. Using `LOCAL_WORLD_ALIGNED` with this error makes the solver diverge (tested: errors of 1.4 to 3.3, plus collisions).
+
+- **Why no minus sign:** the `log` error already points from the hand toward the hook. In tutorial 3 the error was `hand − goal` (the opposite direction), which needed `−pinv(J)`.
+
+---
+
+## Part II: `path.py`
+
+### Why not interpolate `q0 → qe` directly?
+
+```
+ q0 (holding)                 qe (holding)
+      ●───────────────────────────●
+               ▲
+     halfway: (q0 + qe)/2  → the hands drift off the hooks ❌
+               and the arms may pass through the obstacle ❌
+```
+
+A straight line in joint space does not keep the grasp. So we interpolate the **cube** instead, and re-solve IK at every small step ("path projection").
+
+### Tree structure
+
+Each node of the RRT tree `G` stores four things:
+
+```
+G[i] = (parent_index, q, cube_placement, segment)
+
+index 0: (None, q0,  cube_start, [])     ← root, no parent
+index 1: (0,    q1,  cube1, [...])       ← grew from node 0
+index 2: (1,    q2,  cube2, [...])       ← grew from node 1
+index 3: (0,    q3,  cube3, [...])       ← another branch from node 0
+```
+
+`segment` is the list of small IK steps from the parent to this node, so the final path is fine-grained rather than just jumping between nodes.
+
+`getpath(G)` follows the parents backwards from the goal until reaching `None`, then concatenates the segments in order (details below).
+
+### One RRT iteration at a glance
+
+Each function has one small job. One iteration of the loop chains them like this:
+
+```
+ RAND_CUBE        pick a random reachable spot for the cube           ✕
+      │
+ NEAREST_VERTEX   which tree node is closest to ✕?                ●2 ··· ✕
+      │
+ NEW_CONF         cut the distance to ≤ 10 cm, carry the cube    ●2 ──◆ ··· ✕
+      │           there in 1 cm steps (projectpath)
+      │
+ ADD_EDGE_...     store ◆ in the tree, parent = 2                 ●2 ──●5
+      │
+ VALID_EDGE       from ●5, can the cube go straight to the goal?  ●5 ──────■ ?
+      │
+      ├── no  → next iteration
+      └── yes → add the goal node, getpath(G) → path ✅
+```
+
+---
+
+### Helpers: `distance`, `lerp`, `lerpcube`, `nsteps`
+
+| Function | What it returns |
+|---|---|
+| `distance(a, b)` | Euclidean distance `‖b − a‖`. Used on cube positions (3D, in metres) and on `q` vectors |
+| `lerp(a, b, t)` | `a·(1−t) + b·t`: `t = 0` gives `a`, `t = 1` gives `b`, `t = 0.25` is a quarter of the way |
+| `lerpcube(cA, cB, t)` | a cube placement between `cA` and `cB`: position interpolated with `lerp`, rotation kept |
+| `nsteps(cA, cB)` | number of steps so that each step moves the cube at most `STEP` (1 cm), e.g. 5 cm → 5 steps |
+
+---
+
+### `RAND_CUBE()`: random reachable cube spot (II.a)
+
+```python
+p = np.array([uniform(*X_RANGE), uniform(*Y_RANGE), uniform(*Z_RANGE)])   # 1. random x, y, z
+cube_rand = pin.SE3(CUBE_PLACEMENT.rotation, p)                         # 2. make a placement
+q, success = computeqgrasppose(robot, robot.q0, cube, cube_rand)       # 3. IK
+if success: return q, cube_rand                                        # 4. else try again
+```
+
+1. **Random position** inside a box above the table that covers the start, the goal, and the space above the obstacle.
+2. **`pin.SE3(rotation, translation)`** is a **placement**: where an object is (3 numbers) plus how it is rotated (3×3 matrix). It's the 4×4 matrix `[R p; 0 1]` from tutorial 1. IK needs the full placement because the hook positions depend on both. The rotation is copied from the start cube, so the cube never tilts and only its position is random.
+3. **IK** checks that the robot can hold the cube there.
+4. It **repeats until `success`**: hands on hooks, no collision, joint limits respected.
+
+```
+     z ▲   sampling box
+       │  ┌───────────────────┐ 1.30
+       │  │   ✕     ✕    ✕    │
+       │  │ ✕   ███████   ✕   │
+       │  │ ■   █ obs █     ■ │ 0.93 (table)
+       └──┴───────────────────┴──▶ y
+```
+
+**The random spot is imaginary.** It doesn't move the real cube; it's only a **direction for the tree to grow toward**. That's why `computepath` keeps only the cube (`_, cube_rand = RAND_CUBE()`) and drops `q`: the tree computes its own `q`s step by step in `NEW_CONF`. IK is still run here so the tree never chases a spot that is impossible to reach.
+
+---
+
+### `NEAREST_VERTEX(G, cube_rand)`: choose where to grow from
+
+It **only finds** the tree node whose cube is closest to `cube_rand`, and returns its **index**. It does not cut or move anything (cutting is done by `NEW_CONF`).
+
+```
+   tree:       ●0 start    ●1     ●2
+   random:                              ✕
+   distances:  0.42        0.25   0.11  → returns 2
+```
+
+- The distance is measured between **cube positions**: 3 numbers in metres, instead of 15 joint angles.
+- The index is used to read that node's `q` and cube from `G`, and later as the **parent** of the new node.
+- Growing from the closest node means short, likely-to-succeed steps, and it makes the tree spread into unexplored space.
+
+---
+
+### `projectpath(q_start, cube_start, cube_end)`: carry the cube keeping the grasp (II.b)
+
+This is the core of the planner, shared by `NEW_CONF` and `VALID_EDGE`.
+
+**Why "projection":** interpolating the **joints** between two grasp poses makes the in-between poses leave the set of "hands on the hooks" poses. Projecting means pushing every step back onto that set with IK.
+
+```python
+n = nsteps(cube_start, cube_end)                         # 1. number of 1 cm steps
+for i in 1..n:
+    c = lerpcube(cube_start, cube_end, i / n)            # 2. next cube spot on the line
+    q, ok = computeqgrasppose(robot, q_prev, cube, c)    # 3. IK, starting from previous q
+    if not ok: return segment, cube_prev, False          # 4. blocked → stop here
+    segment.append(q); q_prev, cube_prev = q, c          # 5. keep it, continue
+return segment, cube_prev, True                          # 6. reached the end
+```
+
+```
+cube_start ●──○──○──○──○──● cube_end
+              1  2  3  4  5          (t = 0.2, 0.4, … 1.0)
+```
+
+- **IK starts from the previous `q`.** The cube has only moved 1 cm, so the previous pose is almost right: IK converges fast and the arms move smoothly, with no sudden change of elbow pose.
+- **Blocked halfway:**
+  ```
+  cube_start ●──✓──✓──✓──✗ · · ● cube_end
+                       ↑   ↑ step 4: collision / unreachable
+                       last good spot
+  → segment = [q1, q2, q3], cube_reached = spot 3, success = False
+  ```
+
+| Returns | Meaning |
+|---|---|
+| `segment` | the valid poses along the way (`q_start` excluded) |
+| `cube_reached` | where the cube got to: `cube_end`, or the last good spot |
+| `success` | `True` if `cube_end` was reached |
+
+---
+
+### `NEW_CONF(q_near, cube_near, cube_rand, delta)`: grow the tree a bit
+
+**Question it answers:** *how far can I get toward `cube_rand`, at most 10 cm?*
+
+```python
+d = distance(cube_near.translation, cube_rand.translation)
+if d > delta:
+    cube_end = lerpcube(cube_near, cube_rand, delta / d)            # 1. cut to delta
+segment, cube_new, _ = projectpath(q_near, cube_near, cube_end)     # 2. carry the cube
+return segment, cube_new                                            # 3. wherever we got
+```
+
+1. **Cut:** if `cube_rand` is 0.4 m away, `t = 0.1 / 0.4 = 0.25`, so it aims a quarter of the way, exactly 10 cm.
+   ```
+   ●near ────── ◆ · · · · · · · · · · · · · ✕ cube_rand
+            |← 0.1 m →|←──── 0.3 m (ignored) ────→|
+   ```
+2. **Carry:** `projectpath` moves the cube there in 1 cm steps with IK.
+3. **Partial progress is kept.** It ignores `success` (`_`): reaching 2 cm out of 10 is still a useful new node. If not even one step works, `segment` is empty and `computepath` skips this iteration.
+
+**Why cut:** short steps are less likely to hit the obstacle, and the tree grows gradually instead of making long, risky branches.
+
+---
+
+### `ADD_EDGE_AND_VERTEX(G, parent, q, cube, segment)`: store the new node
+
+```python
+G += [(parent, q, cube, segment)]       # same as G.append(...)
+```
+
+| Part of the name | Stored as | Meaning |
+|---|---|---|
+| **VERTEX** | `q`, `cube` | the new robot pose and where the cube is |
+| **EDGE** | `parent` | index of the node it grew from |
+| (extra) | `segment` | the 1 cm IK steps along that edge |
+
+```
+G[0] ●                         G[0] ●
+      ╲          add →               ╲
+G[1]   ●                       G[1]   ●
+                                       ╲  ← edge (parent = 1) + segment
+                               G[2]     ●  ← new vertex
+```
+
+There's no separate edge list: **each node stores its parent**, and that is the edge. The new node always gets index `len(G) − 1`, which is why the goal node is added with parent `len(G) − 1`.
+
+---
+
+### `VALID_EDGE(q_near, cube_near, cube_goal)`: can I finish from here?
+
+**Question it answers:** *can the cube be carried straight to the goal, all the way?*
+
+```python
+segment, _, success = projectpath(q_near, cube_near, cube_goal)
+return success, segment
+```
+
+- **No cut:** it tries the full distance to the goal.
+- **All or nothing:** it ignores `cube_reached` (`_`), so partial progress counts as failure.
+- It returns `segment` so that, on success, those steps become the **last piece of the path**.
+
+```
+●new ──✓──✓──✓──✓──✓──✓──■ goal   → (True,  segment) ✅ done
+●new ──✓──✓──✗ ███ obstacle        → (False, …)      keep searching
+```
+
+### `NEW_CONF` vs `VALID_EDGE`
+
+| | `NEW_CONF` | `VALID_EDGE` |
+|---|---|---|
+| Question | how far toward `cube_rand`? | all the way to the **goal**? |
+| Distance | cut to ≤ `DELTA` (0.1 m) | full |
+| Partial progress | ✅ kept | ❌ failure |
+| Returns | `(segment, cube_new)` | `(success, segment)` |
+| Role | **explore**: small, cautious steps | **shortcut**: one bold attempt after each new node |
+
+---
+
+### `getpath(G)`: read the path backwards
+
+Once the goal node is in the tree, start from it, follow the parents back to the root, then reverse.
+
+```python
+node = G[-1]                            # 1. the goal (last node added)
+while node[0] is not None:              # 2. until the root (parent = None)
+    segments.append(node[3])            #    keep the steps that led here
+    node = G[node[0]]                   #    jump to the parent
+path = [node[1]]                        # 3. root → qinit
+for seg in reversed(segments):          # 4. segments in forward order
+    path += seg
+```
+
+```
+index:   0      1      2      3      4 (goal)
+parent:  None   0      0      2      3
+
+         ●0 ─── ●1          ← dead branch, never visited
+          ╲
+           ●2 ─── ●3 ─── ●4 goal
+
+backwards:  4 → 3 → 2 → 0 → None     segments = [seg4, seg3, seg2]
+reversed:   path = [qinit] + seg2 + seg3 + seg4
+```
+
+- **Why backwards:** each node knows its parent, not its children. From any node there is exactly **one** way back to the root, so walking back from the goal finds the unique chain, and dead branches are left out automatically.
+- **Why segments:** nodes can be up to 10 cm of cube motion apart. The segments hold the 1 cm steps in between, so the path is smooth and the grasp is guaranteed all along.
+
+---
+
+### `computepath(qinit, qgoal, cubeplacementq0, cubeplacementqgoal)`: the planner (II.c)
+
+```
+1. try VALID_EDGE(start → goal) directly       → works? path done
+2. G = [(None, qinit, cube_start, [])]
+3. repeat up to K times:
+       cube_rand  = goal (10% of the time) or RAND_CUBE()
+       i_near     = NEAREST_VERTEX(G, cube_rand)
+       segment, cube_new = NEW_CONF(G[i_near].q, G[i_near].cube, cube_rand)
+       if nothing moved: continue
+       ADD_EDGE_AND_VERTEX(G, i_near, segment[-1], cube_new, segment)
+       ok, segment = VALID_EDGE(new node → goal)
+       if ok: add goal node, path = getpath(G), stop
+4. blend the end of the path onto qgoal
+5. return path   (or [qinit, qgoal] if no path was found)
+```
+
+```
+ iteration 1        iteration 5             iteration 15
+   ●                  ●─●                     ●─●─●
+                      │                       │     ╲
+                      ●                       ●      ●──▶ ■ goal ✅
+                                                 ███
+```
+
+The random spots pull the tree in different directions until one branch gets past the obstacle and `VALID_EDGE` can reach the goal.
+
+**Details:**
+
+- **Direct try first:** if nothing is in the way, no tree is needed.
+- **Goal bias (`GOAL_BIAS = 0.1`):** 10% of the time the goal itself is the random spot, which pulls the tree toward it.
+- **Final blend onto `qgoal`:** IK can reach the goal cube with an equivalent but slightly different grasp (another chest angle). The last steps blend toward `qgoal`, re-projecting each blended `q` onto the grasp, so the path ends exactly on `qgoal` with no jump.
+- **`robot` and `cube`:** `computepath` doesn't receive them, so they are module-level variables set in `__main__`, or created automatically on first use if `path.py` is imported.
+
+**Parameters** (top of `path.py`):
+
+| Name | Value | Meaning |
+|---|---|---|
+| `K` | 1000 | max RRT iterations |
+| `DELTA` | 0.1 m | max cube move per new node |
+| `STEP` | 0.01 m | interpolation step inside `projectpath` |
+| `GOAL_BIAS` | 0.1 | probability of aiming at the goal |
+| `X_RANGE`, `Y_RANGE`, `Z_RANGE` | see file | sampling box for `RAND_CUBE` |
+
+---
+
+### `displaypath(robot, path, dt, viz)`
+
+Shows each configuration in meshcat with a pause of `dt` seconds (`0.05` gives a smooth animation). It moves only the robot; the cube mesh stays at its start placement.
+
+
+---
+
+# Part 2: Dynamics
+
+Part 1 gave a list of configurations `[q0, q1, …, qe]`. That has no notion of time, and it has only been checked in Pinocchio, where nothing has mass. Part 2 makes the robot do it in PyBullet, a physics simulator: there is gravity, the cube has mass, and it is held only by friction.
+
+## Full pipeline
+
+```
+ path = computepath(...)          list of configurations (Part 1)
+        │
+        ▼
+ maketraj(path, T)                add time: q(t), v(t), a(t) for t in [0, T]
+        │
+        ▼
+ every DT = 1 ms:
+   q, v  = sim.getpybulletstate()           read the real robot state
+   tau   = controllaw(...)                  compute joint torques
+   sim.step(tau)                            simulate 1 ms
+```
+
+---
+
+## Part 2.I: `maketraj(path, T)`, from a path to a trajectory
+
+**Goal:** a function of time that gives, at any `t`, the configuration the robot should be in, plus the velocity and acceleration it should have.
+
+```python
+pts = [path[0]] * 2 + list(path) + [path[-1]] * 2   # control points
+q_of_t   = Bezier(pts, t_max=T)                     # position
+vq_of_t  = q_of_t.derivative(1)                     # velocity
+vvq_of_t = vq_of_t.derivative(1)                    # acceleration
+```
+
+The path configurations are used as the **control points** of one Bezier curve.
+
+### Why repeat the first and last configuration twice
+
+The start of a Bezier curve depends only on its first control points:
+
+| At t = 0 | Depends on | Zero when |
+|---|---|---|
+| position | P₀ | always `q0` |
+| velocity | P₁ − P₀ | P₀ = P₁ |
+| acceleration | P₂ − 2P₁ + P₀ | P₀ = P₁ = P₂ |
+
+`path` already starts with `q0`, so adding it **2 more times** gives three equal points, which means zero velocity **and** zero acceleration at the start. The same goes for `qe` at the end. The robot starts and stops at rest, with no torque jump.
+
+### Things to know about this curve
+
+- **It passes near the middle control points, not through them.** The curve is a smoothed version of the path, so it isn't exactly on it. That is fine because the path points are close together (1 cm cube steps), and the controller makes up for the small error.
+- **`T` only sets the speed.** The shape stays the same; velocities scale with `1/T` and accelerations with `1/T²`. Doubling `T` quarters the accelerations, which makes the cube much easier to hold.
+
+  | | measured at T = 4 s | joint limit |
+  |---|---|---|
+  | max joint velocity | 0.62 rad/s | 1 rad/s |
+  | max joint acceleration | 4.9 rad/s² | none |
+
+- **`bezier.py` bug:** the original file treated a list of `n+1` points as a degree `n−1` curve (it dropped a control point and got the derivatives wrong). The course fixed it upstream (commit `d0b5f79`, "Fix Bezier degree off-by-one"), and I merged that fix.
+
+---
+
+## Part 2.II: `controllaw`, from a trajectory to torques
+
+The final torque has three parts:
+
+```
+tau = M·aq + h                    (1) inverse dynamics: follow the trajectory
+    + JLᵀ·fL + JRᵀ·fR             (2) squeeze: grip the cube by friction
+    + JLᵀ·f_up + JRᵀ·f_up         (3) feedforward: carry the weight the model doesn't know about
+```
+
+| Term | Direction | Job | Without it |
+|---|---|---|---|
+| (1) inverse dynamics + PD | follows `q(t)` | moves the arms along the planned path | nothing moves; the arms fall under gravity |
+| (2) squeeze, 30 N per hand | sideways, into the cube | friction stops the cube slipping out | the cube stays on the table |
+| (3) feedforward, ≈ 20 N per hand | straight up | holds the hands up against the extra weight | the arms sag ~3 cm and the cube scrapes the obstacle |
+
+### Key tool: `Jᵀ · f` turns a hand force into joint torques
+
+The Jacobian maps joint velocities to hand velocity: `v_hand = J · q̇`. The power the hand puts into the world must equal the power the joints put in:
+
+```
+f · v_hand  =  f · (J q̇)  =  (Jᵀ f) · q̇      →      tau = Jᵀ f
+```
+
+So to make a hand push with force `f`, add `Jᵀ f` to the torques. Terms (2) and (3) both use this; only `f` differs.
+
+`f` is 6D (force xyz + torque xyz) because `J` has 6 rows. Here the torque part is always 0.
+
+---
+
+### (1) Inverse dynamics + PD
+
+```python
+aq  = aq_ref + Kp * (q_ref - q) + Kv * (vq_ref - vq)    # desired acceleration
+M   = pin.crba(robot.model, robot.data, q)              # mass matrix
+h   = pin.nle(robot.model, robot.data, q, vq)           # gravity + Coriolis
+tau = M @ aq + h
+```
+
+- **`aq`**: "accelerate as the trajectory says, plus a correction": the further behind the robot is (`q_ref − q`), the harder it accelerates back. `Kp = 300` and `Kv = 2√Kp` (critical damping, so no overshoot), as the lab suggests.
+- **`M @ aq + h`**: the torque the robot dynamics need to get exactly that acceleration. `h` cancels gravity, so the PD term only has to correct errors.
+
+**Limitation: this is only as good as the model.** `M` and `h` come from **Pinocchio's** model. Any mass that is in PyBullet but not in Pinocchio is not compensated; the PD term only pushes back after the arm has already drifted.
+
+### Why the model is wrong: masses PyBullet adds
+
+When PyBullet loads the URDFs it prints `No inertial data for link, using mass=1`. Links that have no `<inertial>` tag get a **default 1 kg** in PyBullet, but **0 kg** in Pinocchio:
+
+| Link | Where | PyBullet | Pinocchio | Effect |
+|---|---|---|---|---|
+| `LARM_EFF_Link`, `RARM_EFF_Link` | robot hand frames | 1 kg each | 0 kg | the hands carry an extra 1 kg nobody compensates, so they sag and tilt |
+| `LARM_HOOK_Link`, `RARM_HOOK_Link` | cube hook frames | 1 kg each | not part of the robot | the cube weighs **2.14 kg** (0.14 + 2 × 1), not 0.14 kg |
+| `base_link` | robot body | 1 kg | 0 kg | none (the body rests on the floor) |
+
+How it showed up: holding still at `q0` with the cube removed, the joints still drifted **0.12 rad** (≈ 7°, mostly the wrists), and the cube was carried **~3 cm lower** than planned.
+
+These numbers come from how the lab's simulator loads the files, not from the real robot. I did not change the provided setup; the controller compensates for it (term 3).
+
+---
+
+### (2) Squeeze: grip by friction
+
+```python
+d  = (pR - pL) / np.linalg.norm(pR - pL)     # unit vector from left hand to right hand
+fL = np.hstack([ F_GRIP * d, np.zeros(3)])   # left hand pushes right
+fR = np.hstack([-F_GRIP * d, np.zeros(3)])   # right hand pushes left
+tau += JL.T @ fL + JR.T @ fR
+```
+
+```
+          friction ↑ 10.5 N        friction ↑ 10.5 N
+  left hand ▌──▶ [   cube   ] ◀──▐ right hand
+            squeeze 30 N   ↓    squeeze 30 N
+                       weight 21 N
+```
+
+The cube is held only by friction, and the friction can be at most `μ × squeeze`:
+
+```
+needed:  2 · μ · F_GRIP ≥ m · g
+         2 · 1.0 · F    ≥ 2.14 × 9.81 = 21 N   →   F ≥ 10.5 N per hand
+```
+
+- 20 N was too close: tilted hands touch on an edge and grip less, and moving sideways needs extra friction (`m·a`). The cube did not lift.
+- **30 N** leaves a margin, and the cube lifts.
+
+**The squeeze cannot lift the cube.** The two forces are equal and opposite (+30 N and −30 N), so they add up to **zero**. They only press the cube between the hands; they cannot move it anywhere.
+
+---
+
+### (3) Feedforward: carry the weight the model doesn't know about
+
+```python
+f_up = np.array([0., 0., (1.0 + 2.14 / 2) * 9.81, 0., 0., 0.])   # ≈ 20 N up
+tau += JL.T @ f_up + JR.T @ f_up
+```
+
+**Why it's needed (Newton's third law).** Friction pushes the cube **up** 10.5 N per hand, so the cube pushes each hand **down** 10.5 N. Each hand also carries its hidden 1 kg:
+
+```
+                 f_up ↑ ≈ 20 N   (from the arm joints: Jᵀ · f_up)
+                ┌─────────┐
+                │  hand   │
+                └─────────┘
+       cube's reaction ↓ 10.5 N  +  hidden 1 kg ↓ 9.8 N
+```
+
+Term (1) knows nothing about these 20 N. Without `f_up`, only the PD term pushes back, and only after the hand has dropped. That drop was about 3 cm, which was exactly the planned clearance over the obstacle.
+
+**Analogy:** carrying a box between your palms, the squeeze stops the box sliding out, but your arm muscles still have to hold your hands up. Squeezing hard with relaxed arms means the box stays in your palms while your arms drop.
+
+| | Squeeze `F_GRIP` | Upward force `f_up` |
+|---|---|---|
+| Direction | sideways, opposite on each hand | up, same on both hands |
+| Sum over both hands | 0 | ≈ 41 N up |
+| Job | create friction, so the cube doesn't slip | carry the weight, so the arms don't sag |
+| Failure without it | the cube slips out | the arms drop with the cube |
+
+**Feedforward vs feedback:** the PD term is *feedback*: it reacts after an error appears. `f_up` is *feedforward*: the load is known in advance, so the force is applied before any error appears. Real robots do the same when carrying a known payload.
+
+**Why `LOCAL_WORLD_ALIGNED` here:** gravity points along the **world's** z axis. With `LOCAL_WORLD_ALIGNED`, `[0, 0, +20]` means "up" whatever the hand's orientation. With `pin.LOCAL` it would mean the hand's own z axis, which tilts with the wrist. *The frame of the Jacobian must match the frame the force is written in.* (Part 1 is the opposite case: the error `log(oMhand⁻¹ · oMhook)` is in the hand's own axes, so it needs `pin.LOCAL`.)
+
+**Alternative (same idea, different place):** instead of adding a force, the missing point masses can be added to Pinocchio's model once (`robot.model.inertias[...] += pin.Inertia(...)`). `pin.nle` and `pin.crba` then include them automatically, so inverse dynamics handles the load, and the extra inertia when accelerating is included too.
+
+---
+
+### Results
+
+Before the feedforward (squeeze 30 N, no `f_up`), the cube position in PyBullet every 0.5 s:
+
+```
+t=0.5  z=0.929   y=-0.305    ← start, on the table
+t=2.0  z=1.049   y=-0.347    ← lifted
+t=4.0  z=1.057   y=-0.118    ← crossing the obstacle: bottom at 1.007, obstacle top at 1.00
+t=6.0  z=1.005   y=+0.097    ← lowering
+t=8.0  z=0.926   y=+0.102    ← placed. final (0.403, 0.102, 0.926), target (0.40, 0.11, 0.93): about 1 cm
+```
+
+It reached the target, but the cube **touched the obstacle** (clearance ≤ 0.8 cm, one sample at −0.1 cm), because the arms sagged about 3 cm below the planned height (~1.08 m).
+
+After adding `f_up`, the cube clears the obstacle (checked visually in the PyBullet GUI) and still reaches the target.
+
+### Tuning guide
+
+| Symptom | Change |
+|---|---|
+| cube slides out of the hands | increase `F_GRIP` |
+| arms sag / cube too low over the obstacle | check the feedforward masses in `f_up` |
+| hands shake / cube jitters | lower `F_GRIP` |
+| robot lags behind the reference | increase `total_time` (slower motion) |
+
+### Possible improvements
+
+- **Level 1 trajectory:** fit the Bezier control points with a QP (least squares to the path, with joint-limit and velocity constraints) instead of using the path points directly.
+- **6D hook spring:** replace the hand-to-hand squeeze direction with `f = K · log(oMhand⁻¹ · oMhook)` (using the real cube position from PyBullet), so the force also corrects the hand's **angle** and pulls each hand back onto its hook.
+
+---
+
+## How to run
+
+```bash
+# terminal 1: viewer server (leave running)
+conda activate aro2026
+meshcat-server            # then open http://127.0.0.1:7000/static/
+
+# terminal 2
+conda activate aro2026
+python inverse_geometry.py   # Part I: grasp poses
+python path.py               # Part II: planned path animation
+python control.py            # Part 2: trajectory + control in PyBullet (opens the PyBullet GUI)
+```
