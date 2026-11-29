@@ -107,7 +107,6 @@ if __name__ == "__main__":
     while tcur < total_time:
         rununtil(controllaw, DT, sim, robot, trajs, tcur, cube)
         tcur += DT
-        tcur += DT
         if int(round(tcur / DT)) % 500 == 0:          # every 0.5 s
             p = pyb.getBasePositionAndOrientation(sim.cubeId)[0]
             print("t=%.1f  cube x=%.3f y=%.3f z=%.3f" % (tcur, *p))
