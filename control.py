@@ -86,20 +86,12 @@ if __name__ == "__main__":
     sim.setqsim(q0)
     
     
-    #TODO this is just an example, you are free to do as you please.
-    #In any case this trajectory does not follow the path 
-    #0 init and end velocities
-    def maketraj(path,T): #TODO compute a real trajectory !
-        pts = [path[0]] * 2 + list(path) + [path[-1]] * 2 
-        q_of_t = Bezier(pts,t_max=T)
-        vq_of_t = q_of_t.derivative(1)
-        vvq_of_t = vq_of_t.derivative(1)
-        return q_of_t, vq_of_t, vvq_of_t
-    
-    
-    #TODO this is just a random trajectory, you need to do this yourself
-    total_time=8.
-    trajs = maketraj(path , total_time)   
+    # trajectory: least-squares Bezier fit of the path, duration from the
+    # velocity / acceleration limits (see trajectory.py)
+    from trajectory import maketraj
+    q_of_t, vq_of_t, vvq_of_t, total_time = maketraj(path, robot)
+    trajs = (q_of_t, vq_of_t, vvq_of_t)
+    print("trajectory duration: %.1f s" % total_time)
     
     tcur = 0.
     
