@@ -20,6 +20,8 @@ K = 1000                 # max number of RRT iterations
 DELTA = 0.1              # max distance (m) the cube moves per new node
 STEP = 0.01              # cube interpolation step (m) when projecting an edge
 GOAL_BIAS = 0.1          # probability of growing straight toward the goal
+OBSTACLE_MARGIN = 0.03   # min distance (m) kept between the obstacle and the cube / robot
+FUNNEL_SLOPE = 0.25      # near start / goal the margin shrinks to their clearance (m per m of cube motion)
 
 # Sampling box for random cube positions (m)
 X_RANGE = (0.30, 0.50)
@@ -29,12 +31,31 @@ Z_RANGE = (0.93, 1.30)
 # robot and cube are needed by IK but are not arguments of computepath:
 # they are set by __main__, or created on first use if this file is imported.
 robot, cube = None, None
+funnel = None               # (start pos, start clearance, goal pos, goal clearance), set by computepath
 
 def _ensure_setup():
     global robot, cube
     if robot is None or cube is None:
         from setup_pinocchio import setuppinocchio
         robot, _, _, cube = setuppinocchio()
+
+def obstacleclearance(q, cube_placement):
+    '''Smallest distance (m) between the obstacle and anything else (cube or robot link).'''
+    setcubeplacement(robot, cube, cube_placement)
+    cm, cd = robot.collision_model, robot.collision_data
+    iobs = cm.getGeometryId('obstaclebase_0')
+    pairs = [k for k, p in enumerate(cm.collisionPairs) if iobs in (p.first, p.second)]
+    pin.updateGeometryPlacements(robot.model, robot.data, cm, cd, q)
+    return min(pin.computeDistance(cm, cd, k).min_distance for k in pairs)
+
+def localmargin(cube_placement):
+    '''Required clearance at this cube placement: OBSTACLE_MARGIN, shrinking near the
+       start / goal to the clearance they already have (so the planner can leave / arrive).'''
+    ps, cs, pg, cg = funnel
+    p = cube_placement.translation
+    return min(OBSTACLE_MARGIN,
+               cs + FUNNEL_SLOPE * distance(p, ps),
+               cg + FUNNEL_SLOPE * distance(p, pg)) - 1e-3
 
 
 # ---------------------------------------------------------------- helpers
@@ -115,7 +136,7 @@ def projectpath(q_start, cube_start, cube_end):
     for i in range(1, n + 1):
         c = lerpcube(cube_start, cube_end, i / n)
         q, ok = computeqgrasppose(robot, q_prev, cube, c)   # IK from previous q
-        if not ok:                                          # IK failed / collision / limits
+        if not ok or obstacleclearance(q, c) < localmargin(c):   # IK failed / collision / too close
             return segment, cube_prev, False
         segment.append(q)
         q_prev, cube_prev = q, c
@@ -143,7 +164,12 @@ def VALID_EDGE(q_near, cube_near, cube_goal):
 #returns a collision free path from qinit to qgoal under grasping constraints
 #the path is expressed as a list of configurations
 def computepath(qinit, qgoal, cubeplacementq0, cubeplacementqgoal):
+    global funnel
     _ensure_setup()
+
+    # clearance of start / goal: the margin funnels down to these values near them
+    funnel = (cubeplacementq0.translation, obstacleclearance(qinit, cubeplacementq0),
+              cubeplacementqgoal.translation, obstacleclearance(qgoal, cubeplacementqgoal))
 
     # direct connection first: no tree needed if nothing is in the way
     ok, segment = VALID_EDGE(qinit, cubeplacementq0, cubeplacementqgoal)
