@@ -19,6 +19,7 @@ from tools import setcubeplacement
 K = 1000                 # max number of RRT iterations
 DELTA = 0.1              # max distance (m) the cube moves per new node
 STEP = 0.01              # cube interpolation step (m) when projecting an edge
+STEP_ROT = np.radians(3) # cube interpolation step (rad) for turning
 GOAL_BIAS = 0.1          # probability of growing straight toward the goal
 OBSTACLE_MARGIN = 0.03   # min distance (m) kept between the obstacle and the cube / robot
 FUNNEL_SLOPE = 0.25      # near start / goal the margin shrinks to their clearance (m per m of cube motion)
@@ -32,6 +33,7 @@ Z_RANGE = (0.93, 1.30)
 # they are set by __main__, or created on first use if this file is imported.
 robot, cube = None, None
 funnel = None               # (start pos, start clearance, goal pos, goal clearance), set by computepath
+cuberange = None            # (start, goal) cube placements, set by computepath: RAND_CUBE rotations
 
 def _ensure_setup():
     global robot, cube
@@ -68,25 +70,35 @@ def lerp(a, b, t):
     '''Linear interpolation between a and b, t in [0, 1].'''
     return a * (1 - t) + b * t
 
+def angle(cA, cB):
+    '''Rotation angle (rad) between the orientations of two cube placements.'''
+    return norm(pin.log3(cA.rotation.T @ cB.rotation))
+
 def lerpcube(cA, cB, t):
-    '''Cube placement between cA and cB (same rotation, interpolated position).'''
-    return pin.SE3(cA.rotation, lerp(cA.translation, cB.translation, t))
+    '''Cube placement between cA and cB: position and rotation interpolated.'''
+    R = cA.rotation @ pin.exp3(t * pin.log3(cA.rotation.T @ cB.rotation))
+    return pin.SE3(R, lerp(cA.translation, cB.translation, t))
 
 def nsteps(cA, cB):
-    '''Number of interpolation steps so that each step moves the cube at most STEP.'''
-    return max(1, int(np.ceil(distance(cA.translation, cB.translation) / STEP)))
+    '''Number of interpolation steps so that each step moves the cube at most STEP
+       and turns it at most STEP_ROT.'''
+    n = max(distance(cA.translation, cB.translation) / STEP, angle(cA, cB) / STEP_ROT)
+    return max(1, int(np.ceil(n)))
 
 
 # ---------------------------------------------------------------- II.a sampling
 
 def RAND_CUBE():
-    '''Random cube placement inside the sampling box for which a valid grasp exists.
+    '''Random cube placement inside the sampling box for which a valid grasp exists,
+       with a random rotation between the start's and the goal's.
        Returns (q, cube_placement).'''
+    cstart, cgoal = cuberange if cuberange is not None else (CUBE_PLACEMENT, CUBE_PLACEMENT)
     while True:
         p = np.array([np.random.uniform(*X_RANGE),
                       np.random.uniform(*Y_RANGE),
                       np.random.uniform(*Z_RANGE)])
-        cube_rand = pin.SE3(CUBE_PLACEMENT.rotation, p)
+        R = lerpcube(cstart, cgoal, np.random.rand()).rotation
+        cube_rand = pin.SE3(R, p)
         q, success = computeqgrasppose(robot, robot.q0, cube, cube_rand)
         if success:
             return q, cube_rand
@@ -164,8 +176,9 @@ def VALID_EDGE(q_near, cube_near, cube_goal):
 #returns a collision free path from qinit to qgoal under grasping constraints
 #the path is expressed as a list of configurations
 def computepath(qinit, qgoal, cubeplacementq0, cubeplacementqgoal):
-    global funnel
+    global funnel, cuberange
     _ensure_setup()
+    cuberange = (cubeplacementq0, cubeplacementqgoal)
 
     # clearance of start / goal: the margin funnels down to these values near them
     funnel = (cubeplacementq0.translation, obstacleclearance(qinit, cubeplacementq0),
