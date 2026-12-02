@@ -633,8 +633,106 @@ After adding `f_up`, the cube clears the obstacle (checked visually in the PyBul
 
 ### Possible improvements
 
-- **Level 1 trajectory:** fit the Bezier control points with a QP (least squares to the path, with joint-limit and velocity constraints) instead of using the path points directly.
-- **6D hook spring:** replace the hand-to-hand squeeze direction with `f = K · log(oMhand⁻¹ · oMhook)` (using the real cube position from PyBullet), so the force also corrects the hand's **angle** and pulls each hand back onto its hook.
+- **Target rotations of 15° or more:** not supported yet (see Part 2.III). The planner would need to interpolate the cube's rotation, not only its position.
+- The level 1 trajectory (QP fit) is now done in `trajectory.py`. The 6D hook spring was tried and removed (see the experiment section below).
+
+---
+
+## Part 2.III: Robustness testing and the obstacle margin
+
+### How the tests were run
+
+Each trial runs the whole pipeline headless (IK → `computepath` → `maketraj` → PyBullet, plus a 1 s hold at the end) and records: whether IK and the planner succeed, the closest distance of the **cube** and of the **robot** to the obstacle, and the final position and angle error. Success means ending within 3 cm and 10° of the target.
+
+Noise: start and target moved by up to ±5 cm in x and y, some cases also rotated about z.
+
+### Finding 1: many noisy placements cannot be grasped at all
+
+With ±5 cm of noise, **IK failed in 6 of 10 trials**. In every failure the hands reached the hooks (error < 1 mm); what failed was the collision check: a **wrist or upper arm hit the obstacle**. The hands hold the cube on its ±y faces, so moving the cube toward the wall pushes a wrist into it. 30 random restarts per case found no other valid arm shape. Only **29%** of ±5 cm noisy placements are graspable.
+
+So these failures are not bugs: there is no valid grasp there. All later tests use only graspable placements.
+
+### Finding 2: the cube touched the obstacle
+
+On graspable placements everything reached the target, but in the default case and seed 8 the cube **touched** the obstacle (clearance −0.0 cm). Measuring the clearance at each stage of the pipeline on the same path:
+
+| Stage | Cube–obstacle clearance |
+|---|---|
+| planned path | +0.24 cm |
+| trajectory `q(t)` (smoothing) | −0.08 cm |
+| PyBullet | −0.01 cm |
+
+The planner accepted any pose that does not *touch* the obstacle, so it planned 2 mm above it; trajectory smoothing and tracking errors used up those 2 mm. (The weight was **not** the cause here: the measured sag at the closest point was ≈ 0 mm.)
+
+**Fix 1: a clearance margin in the planner.** In `projectpath`, a 1 cm step is now rejected if IK fails **or** the clearance is below a margin (3 cm), using `pin.computeDistance` on the obstacle's collision pairs. Every planner function goes through `projectpath`, so the whole RRT keeps the margin without other changes.
+
+### Finding 3: the robot's hand hit the obstacle (seed 8)
+
+With the cube margin, seed 8 still dropped the cube while lowering it onto the target. Logging **every** contact of the robot showed the **right hand (`RARM_JOINT5_Link`) hitting the obstacle** at t = 9.4 s; the wall pushed the hand (10 → 33 N), the grip faded (30 → 13 N) and the cube fell. The margin only protected the cube; robot links were only checked for actual collision.
+
+**Fix 2: margin for the robot links too, as a "funnel".** `obstacleclearance(q, cube)` returns the smallest distance between the obstacle and anything (cube or any of the 40 robot link geometries). But at the start and goal poses a wrist already sits 0.1–3.7 cm from the wall, so one global margin would have to be tiny. Instead, the required clearance depends on where the cube is:
+
+```
+margin(c) = min( 3 cm,  start clearance + 0.25·|c − start|,  goal clearance + 0.25·|c − goal| )
+
+   3 cm ─────────────────────────────
+        ╲                         ╱
+ start   ●                       ●   goal        (allowed close only near the endpoints)
+```
+
+### Results with the funnel margin (9 graspable cases)
+
+| | Before the margin | After |
+|---|---|---|
+| Cases reaching the target | 8/9 | **9/9** |
+| Cube–obstacle clearance | −0.0 to 8.4 cm | **+2.7 to 8.0 cm** |
+| Robot closest approach | not measured (seed 8 hit) | equals the goal / start pose's own clearance |
+| Planning time | 11–58 s | 10–236 s (slower: more steps are rejected) |
+
+### Limitation: target rotations
+
+Targets rotated by **−15°, −30°, −45° and −60°** (graspable) all **fail in the planner** (no path after ~8 min, then the `[qinit, qgoal]` fallback). `lerpcube` keeps the start rotation and `RAND_CUBE` samples cubes at the default rotation, so the tree never turns the cube. The small rotations of the noise tests (≤ 8°) work because the final blend onto `qgoal` covers them. Positive rotations (+15° to +90°) and ±90° cannot even be grasped (the right arm hits the obstacle or the arms collide).
+
+---
+
+## Experiment: hand-to-hook spring (tried and removed)
+
+Kept here for review; the code is in git commit `94434a9` (`git show 94434a9 -- control.py`).
+
+### Why it was tried
+
+Seed 8 dropped the cube, and in the PyBullet window the hands looked **misaligned** with the cube faces. The idea: the controller never looks at the cube, so add a term that pulls each hand onto its hook, in **position and angle**, using the cube's real pose.
+
+### What it did
+
+**Step 1, measure** (`hookerrors`): read the cube pose from PyBullet, move Pinocchio's cube there, and compute each hand's 6D error to its hook with the same formula as IK, `nu = log(oMhand⁻¹ · oMhook)`. Checked: 0.3 mm / 0.1° at the grasp pose, 10 mm when the cube is moved 1 cm, 5° when it is turned 5°.
+
+**Step 2, apply:** a spring in each hand's own frame, so with `pin.LOCAL` Jacobians:
+
+```python
+K6 = [K_POS]*3 + [K_ROT]*3          # 300 N/m, 10 Nm/rad
+tau += JL_localᵀ @ (K6 * nuL) + JR_localᵀ @ (K6 * nuR)
+```
+
+No damping term: damping the hand's absolute velocity would brake the planned motion itself, and the joint PD (`Kv`) already damps.
+
+### What the measurements showed
+
+1. With the spring, seed 8 **still failed**. Logging the hand-to-hook error showed the hands were **perfectly aligned** (≤ 0.6°, ≤ 0.4 mm) until t = 9.25 s, then everything went wrong in half a second: the real cause was the **hand hitting the obstacle** (Finding 3), which a spring cannot fix. The misalignment in the window was a consequence, seen after the drop.
+2. After the funnel margin, the 9 cases were run **with and without** the spring, on identical paths:
+
+| | Spring off | Spring on |
+|---|---|---|
+| Cases passed | 9/9 | 9/9 |
+| Max hand-to-hook error while carrying | 0.3–0.5 mm, 0.2–1.0° | 0.3–0.5 mm, 0.2–1.0° |
+
+### Decision
+
+Removed: without it the hands already stay within 0.5 mm / 1° of the hooks, so it adds complexity with no measured benefit. Also, it reads the cube's **true pose from the simulator**, which a real robot would not have without a camera.
+
+### Lesson
+
+The fix was designed from what the failure **looked like** before measuring. Measuring first (hand alignment, and *all* robot contacts rather than only the cube's) would have pointed straight to the wall contact.
 
 ---
 
