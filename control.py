@@ -6,10 +6,9 @@ Created on Wed Sep  6 15:32:51 2023
 @author: stonneau
 """
 
-from config import LEFT_HAND, RIGHT_HAND, LEFT_HOOK, RIGHT_HOOK
+from config import LEFT_HAND, RIGHT_HAND
 import numpy as np
 import pybullet as pyb
-from tools import setcubeplacement, getcubeplacement
 
 from bezier import Bezier
 from path import computepath
@@ -19,21 +18,6 @@ import pinocchio as pin
 Kp = 300.               # proportional gain (P of PD)
 Kv = 2 * np.sqrt(Kp)   # derivative gain (D of PD)
 F_GRIP = 30.   # N, squeeze force of each hand on the cube
-K_POS = 300.   # N/m, hook spring: pulls each hand onto its hook
-K_ROT = 10.    # Nm/rad, hook spring: turns each palm flat against its face
-
-
-def hookerrors(sim, robot, cube):
-    '''6D error (position + angle) of each hand to its hook on the real cube,
-       in the hand's own frame. Needs framesForwardKinematics for the current q.'''
-    pos, quat = pyb.getBasePositionAndOrientation(sim.cubeId)     # real cube pose
-    setcubeplacement(robot, cube, pin.XYZQUATToSE3(np.r_[pos, quat]))
-    errs = []
-    for hand, hook in ((LEFT_HAND, LEFT_HOOK), (RIGHT_HAND, RIGHT_HOOK)):
-        oMhand = robot.data.oMf[robot.model.getFrameId(hand)]
-        oMhook = getcubeplacement(cube, hook)
-        errs.append(pin.log(oMhand.inverse() * oMhook).vector)     # same as in IK
-    return errs
 
 def controllaw(sim, robot, trajs, tcurrent, cube):
     q, vq = sim.getpybulletstate()
@@ -77,14 +61,6 @@ def controllaw(sim, robot, trajs, tcurrent, cube):
 
     f_up = np.array([0., 0., (1.0 + 2.14 / 2) * 9.81, 0., 0., 0.])
     tau = tau + JL.T @ f_up + JR.T @ f_up
-
-    # ---- hook spring: keep each hand on its hook, flat on the cube face ----
-    # error in the hand's own frame, so the Jacobian must be LOCAL (as in IK)
-    nuL, nuR = hookerrors(sim, robot, cube)
-    JLl = pin.getFrameJacobian(robot.model, robot.data, idL, pin.LOCAL)
-    JRl = pin.getFrameJacobian(robot.model, robot.data, idR, pin.LOCAL)
-    K6 = np.r_[[K_POS] * 3, [K_ROT] * 3]
-    tau = tau + JLl.T @ (K6 * nuL) + JRl.T @ (K6 * nuR)
 
     sim.step(tau)
 
